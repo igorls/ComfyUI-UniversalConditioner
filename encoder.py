@@ -16,6 +16,7 @@ import os
 import struct
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -32,7 +33,8 @@ except ImportError:
 DEFAULT_URL = "http://127.0.0.1:8000"
 API_KEY_ENV = "UNICOND_API_KEY"
 QI21_SYSTEM_PROMPT = "Comprehend and analyze the provided prompt."
-PROFILES = ("auto", "minimax_h3", "qwen_image_21")
+MING_SUFFIX_TEXT = "<|role_end|><role>ASSISTANT</role>"
+PROFILES = ("auto", "minimax_h3", "qwen_image_21", "ming_image")
 
 _HTTP_LOCAL = threading.local()
 _TARGET_TOK_CACHE = {}
@@ -128,22 +130,33 @@ def decode_hidden_response(raw):
 
 
 def find_user_span(token_texts, seq_len):
-    """Locate (start, end) of user content tokens inside a Qwen chat-templated prompt."""
+    """Locate (start, end) of user content tokens inside a Qwen chat-templated prompt.
+
+    When chat wrapper markers (`<|im_start|>user\\n` ... `<|im_end|>`) are found and enclose
+    zero user tokens (e.g., empty or whitespace-only prompt stripped by the server), returns
+    `(start, start)` rather than falling back to the full template span `(0, seq_len)`.
+    """
     if not token_texts or len(token_texts) != seq_len:
         return 0, seq_len
     start = 0
+    found_start = False
     if token_texts[0] == "<|im_start|>":
         acc = ""
         for idx in range(1, min(seq_len, 8)):
             acc += token_texts[idx]
             if acc.endswith("user\n"):
                 start = idx + 1
+                found_start = True
                 break
     end = seq_len
+    found_end = False
     for idx in range(start, seq_len):
         if token_texts[idx] == "<|im_end|>":
             end = idx
+            found_end = True
             break
+    if found_start and found_end and end == start:
+        return start, start
     if end <= start:
         return 0, seq_len
     return start, end
@@ -281,9 +294,44 @@ def target_token_byte_lens(target_tok, token_ids):
     return [len(t.encode("utf-8")) if int(tid) in added else len(t) for tid, t in zip(token_ids, raw_toks)]
 
 
-def get_target_tokenizer(profile):
-    """Load the lightweight CPU-only target HuggingFace tokenizer for `profile` (0 B VRAM)."""
-    tok = _TARGET_TOK_CACHE.get(profile)
+class _MingByteLevelTokenizer:
+    """Zero-VRAM ByteLevel BPE wrapper backed by `tokenizer_json` inside a Ming Image TE safetensors."""
+
+    def __init__(self, tok):
+        self._tok = tok
+        self._added_by_str = {
+            str(v.content if hasattr(v, "content") else v): int(k)
+            for k, v in tok.get_added_tokens_decoder().items()
+        }
+
+    def encode(self, text, add_special_tokens=False):
+        return self._tok.encode(text, add_special_tokens=add_special_tokens).ids
+
+    def decode(self, ids, skip_special_tokens=False):
+        return self._tok.decode([int(i) for i in ids], skip_special_tokens=skip_special_tokens)
+
+    def convert_ids_to_tokens(self, ids):
+        return [self._tok.id_to_token(int(i)) or "" for i in ids]
+
+    def convert_tokens_to_ids(self, token):
+        return self._tok.token_to_id(token)
+
+    def get_added_vocab(self):
+        return self._added_by_str
+
+
+def _resolve_text_encoder_path(model_name):
+    if os.path.isfile(model_name):
+        return model_name
+    import folder_paths
+
+    return folder_paths.get_full_path_or_raise("text_encoders", model_name)
+
+
+def get_target_tokenizer(profile, embed_model=None):
+    """Load the lightweight CPU-only target tokenizer for `profile` (0 B VRAM)."""
+    cache_key = (profile, embed_model) if profile == "ming_image" else profile
+    tok = _TARGET_TOK_CACHE.get(cache_key)
     if tok is not None:
         return tok
     if profile == "qwen_image_21":
@@ -292,29 +340,35 @@ def get_target_tokenizer(profile):
     elif profile == "minimax_h3":
         from comfy.text_encoders.minimax import MiniMaxH3Tokenizer
         tok = MiniMaxH3Tokenizer().qwen3vl_32b.tokenizer
+    elif profile == "ming_image":
+        if not embed_model:
+            raise ValueError("ming_image profile requires target_embed_model for embedded tokenizer_json")
+        from safetensors import safe_open
+        from tokenizers import Tokenizer
+
+        path = _resolve_text_encoder_path(embed_model)
+        with safe_open(path, framework="pt", device="cpu") as f:
+            raw_json = f.get_tensor("tokenizer_json").numpy().tobytes().decode("utf-8")
+        tok = _MingByteLevelTokenizer(Tokenizer.from_str(raw_json))
     else:
         raise ValueError("Unsupported target tokenizer profile: %r" % (profile,))
-    _TARGET_TOK_CACHE[profile] = tok
+    _TARGET_TOK_CACHE[cache_key] = tok
     return tok
 
 
 def lookup_target_embeddings(embed_model_name, token_ids):
     """Zero-VRAM mmap lookup of target embed_tokens rows [L, D] from a safetensors encoder file."""
     from safetensors import safe_open
-    import folder_paths
 
     entry = _EMBED_MMAP_CACHE.get(embed_model_name)
     if entry is None:
-        path = (
-            embed_model_name
-            if os.path.isfile(embed_model_name)
-            else folder_paths.get_full_path_or_raise("text_encoders", embed_model_name)
-        )
+        path = _resolve_text_encoder_path(embed_model_name)
         handle = safe_open(path, framework="pt", device="cpu")
         w_key = None
         for cand in (
             "model.embed_tokens.weight",
             "model.language_model.embed_tokens.weight",
+            "thinker.embed_tokens.weight",
             "embed_tokens.weight",
         ):
             if cand in handle.keys():
@@ -334,23 +388,58 @@ def lookup_target_embeddings(embed_model_name, token_ids):
         s_key = w_key + "_scale" if (w_key + "_scale") in handle.keys() else None
         w_slice = handle.get_slice(w_key)
         s_slice = handle.get_slice(s_key) if s_key else None
+        s_scalar = (
+            handle.get_tensor(s_key).float()
+            if (s_slice is not None and len(s_slice.get_shape()) == 0)
+            else None
+        )
         vocab_size, dim = int(w_slice.get_shape()[0]), int(w_slice.get_shape()[1])
-        entry = (handle, w_slice, s_slice, vocab_size, dim)
+        entry = (handle, w_slice, s_slice, s_scalar, vocab_size, dim)
         _EMBED_MMAP_CACHE[embed_model_name] = entry
 
-    _, w_slice, s_slice, vocab_size, dim = entry
+    _, w_slice, s_slice, s_scalar, vocab_size, dim = entry
     rows = []
     zero = torch.zeros(dim, dtype=torch.float32)
     for tid in token_ids:
         itid = int(tid)
         if 0 <= itid < vocab_size:
             r = w_slice[itid].float()
-            if s_slice is not None:
+            if s_scalar is not None:
+                r = r * s_scalar
+            elif s_slice is not None:
                 r = r * s_slice[itid].float()
             rows.append(r)
         else:
             rows.append(zero)
     return torch.stack(rows, dim=0) if rows else torch.zeros(0, dim, dtype=torch.float32)
+
+
+def _match_orig_segment(cand, src_blens, src_texts, use_bytes):
+    """Match an original prompt string against server token byte/char spans, tolerating strip & NFC."""
+    if not cand:
+        return None
+    stripped = cand.strip()
+    candidates = [cand]
+    if stripped != cand:
+        candidates.append(stripped)
+    nfc = unicodedata.normalize("NFC", cand)
+    if nfc not in candidates:
+        candidates.append(nfc)
+    nfc_stripped = unicodedata.normalize("NFC", stripped)
+    if nfc_stripped not in candidates:
+        candidates.append(nfc_stripped)
+
+    if use_bytes:
+        target_bytes = sum(int(x) for x in src_blens)
+        for c in candidates:
+            if len(c.encode("utf-8")) == target_bytes:
+                return c
+    else:
+        joined = "".join(src_texts)
+        for c in candidates:
+            if c == joined:
+                return c
+    return None
 
 
 def _extract_orig_text_segments(parts):
@@ -429,11 +518,12 @@ def unpack_to_target_vocab(
         seg_str = None
         if use_orig_segs:
             cand = orig_text_segs[orig_seg_idx]
-            if use_bytes:
-                if sum(src_byte_lens[i:j]) == len(cand.encode("utf-8")):
-                    seg_str = cand
-            elif "".join(seg_texts) == cand:
-                seg_str = cand
+            seg_str = _match_orig_segment(
+                cand,
+                src_byte_lens[i:j] if use_bytes else None,
+                seg_texts,
+                use_bytes=use_bytes,
+            )
         orig_seg_idx += 1
         if seg_str is None:
             seg_str = "".join(seg_texts)
@@ -469,7 +559,8 @@ def unpack_to_target_vocab(
 
 def project_with_modality(h, proj, tags, cache, split_pos=None, split_len=None):
     """Apply adapter projection, optionally routing vision tokens (tags == 0) through a dedicated branch."""
-    if "W_vis" not in proj and not any(k.startswith("mlp_vis.") for k in proj):
+    has_vis_linear = ("W_vis" in proj) or ("W_vis_u" in proj and "W_vis_v" in proj)
+    if not has_vis_linear and not any(k.startswith("mlp_vis.") for k in proj):
         return projector.project(h, proj, cache, split_pos=split_pos, split_len=split_len)
 
     vis_mask = tags.to(device=h.device) == 0
@@ -507,6 +598,9 @@ def project_with_modality(h, proj, tags, cache, split_pos=None, split_len=None):
         }
         if "W_vis" in proj:
             vp["W"] = proj["W_vis"].float()
+        elif "W_vis_u" in proj and "W_vis_v" in proj:
+            vp["W_u"] = proj["W_vis_u"].float()
+            vp["W_v"] = proj["W_vis_v"].float()
         for k, v in proj.items():
             if k.startswith("mlp_vis."):
                 vp["mlp." + k[len("mlp_vis."):]] = v
@@ -515,8 +609,9 @@ def project_with_modality(h, proj, tags, cache, split_pos=None, split_len=None):
         cache["_vis_proj"] = vp
 
     vis_h = h[:, vis_mask, :]
-    if "W_vis" in proj and vis_h.shape[-1] > proj["W_vis"].shape[0]:
-        vis_h = vis_h[..., :proj["W_vis"].shape[0]]
+    vis_d_in = cache["_vis_proj"]["mean_in"].shape[0]
+    if vis_h.shape[-1] > vis_d_in:
+        vis_h = vis_h[..., :vis_d_in]
     vis_cond = projector.project(vis_h, cache["_vis_proj"], vis_cache)
 
     d_out = vis_cond.shape[-1] if txt_cond is None else txt_cond.shape[-1]
@@ -529,6 +624,80 @@ def project_with_modality(h, proj, tags, cache, split_pos=None, split_len=None):
     if sink is not None and cond.shape[1] > 0:
         cond[:, 0] = sink.to(device=cond.device, dtype=cond.dtype)
     return cond
+
+
+def _dequant_ming_weight(f, keys, prefix, device):
+    """Dequantize a MingConnector weight tensor (including ComfyUI ConvRot INT8)."""
+    w = f.get_tensor(prefix + ".weight")
+    cq_key = prefix + ".comfy_quant"
+    if cq_key in keys:
+        cq = json.loads(f.get_tensor(cq_key).numpy().tobytes().decode("utf-8"))
+        if cq.get("format") == "int8_tensorwise":
+            import comfy.quant_ops as qops
+
+            s = f.get_tensor(prefix + ".weight_scale")
+            w_dev = w.to(device=device)
+            s_dev = s.to(device=device)
+            params = qops.TensorWiseINT8Layout.Params(
+                scale=s_dev,
+                orig_dtype=torch.bfloat16,
+                orig_shape=tuple(w.shape),
+                convrot=bool(cq.get("convrot", False)),
+                convrot_groupsize=int(cq.get("convrot_groupsize", 256)),
+            )
+            return qops.TensorWiseINT8Layout.dequantize(w_dev, params).to(torch.bfloat16)
+    s_key = prefix + ".weight_scale"
+    if s_key in keys:
+        w = w.to(device=device, dtype=torch.float32) * f.get_tensor(s_key).to(device=device, dtype=torch.float32)
+    return w.to(device=device, dtype=torch.bfloat16)
+
+
+def _run_ming_connector(pre_conn, embed_model, cache, device):
+    """Lazily load and run Ming Image's 28-layer MingConnector (only when cap_mode='pre_conn')."""
+    conn_wrap = cache.get("_ming_conn")
+    if conn_wrap is None:
+        if not embed_model:
+            raise ValueError("cap_mode='pre_conn' requires target_embed_model for MingConnector weights")
+        from safetensors import safe_open
+        import comfy.ops
+        from comfy.text_encoders.ming_image import MingConnector, MingConnectorConfig
+
+        path = _resolve_text_encoder_path(embed_model)
+        cfg = MingConnectorConfig()
+        conn = MingConnector(cfg, device=device, dtype=torch.bfloat16, ops=comfy.ops.disable_weight_init)
+        proj_in = torch.nn.Linear(2048, cfg.hidden_size, bias=True, device=device, dtype=torch.bfloat16)
+        proj_out = torch.nn.Linear(cfg.hidden_size, 2560, bias=True, device=device, dtype=torch.bfloat16)
+
+        with safe_open(path, framework="pt", device="cpu") as f:
+            keys = set(f.keys())
+            proj_in.weight.data.copy_(f.get_tensor("proj_in.weight").to(device=device, dtype=torch.bfloat16))
+            proj_in.bias.data.copy_(f.get_tensor("proj_in.bias").to(device=device, dtype=torch.bfloat16))
+            proj_out.weight.data.copy_(f.get_tensor("proj_out.weight").to(device=device, dtype=torch.bfloat16))
+            proj_out.bias.data.copy_(f.get_tensor("proj_out.bias").to(device=device, dtype=torch.bfloat16))
+            conn.norm.weight.data.copy_(f.get_tensor("connector.norm.weight").to(device=device, dtype=torch.bfloat16))
+            for i in range(cfg.num_hidden_layers):
+                p = "connector.layers.%d" % i
+                blk = conn.layers[i]
+                blk.input_layernorm.weight.data.copy_(f.get_tensor(p + ".input_layernorm.weight").to(device=device, dtype=torch.bfloat16))
+                blk.post_attention_layernorm.weight.data.copy_(f.get_tensor(p + ".post_attention_layernorm.weight").to(device=device, dtype=torch.bfloat16))
+                for sub in ("q_proj", "k_proj", "v_proj", "o_proj"):
+                    mod = getattr(blk.self_attn, sub)
+                    mod.weight.data.copy_(_dequant_ming_weight(f, keys, p + ".self_attn." + sub, device))
+                    bk = p + ".self_attn." + sub + ".bias"
+                    if bk in keys and mod.bias is not None:
+                        mod.bias.data.copy_(f.get_tensor(bk).to(device=device, dtype=torch.bfloat16))
+                for sub in ("gate_proj", "up_proj", "down_proj"):
+                    getattr(blk.mlp, sub).weight.data.copy_(_dequant_ming_weight(f, keys, p + ".mlp." + sub, device))
+
+        conn_wrap = torch.nn.ModuleDict({"proj_in": proj_in, "connector": conn, "proj_out": proj_out})
+        conn_wrap.train(False)
+        for param in conn_wrap.parameters():
+            param.requires_grad_(False)
+        cache["_ming_conn"] = conn_wrap
+
+    x = conn_wrap["proj_in"](pre_conn.to(device=device, dtype=torch.bfloat16))
+    x = conn_wrap["connector"](x)
+    return conn_wrap["proj_out"](x).float()
 
 
 def _get_http_conn(parsed, timeout):
@@ -612,15 +781,16 @@ def fetch_hidden_states(url, parts, model="", layer=-1, layers=None, api_key="",
 class UniCondRemoteCLIP:
     """Duck-typed ComfyUI CLIP backed by a remote external hidden-states server (0 B encoder VRAM)."""
 
-    def __init__(self, url=DEFAULT_URL, model="", layer=-1, adapter_path=None, api_key="", timeout=120, profile="auto"):
+    def __init__(self, url=DEFAULT_URL, model="", layer=-1, adapter_path=None, api_key="", timeout=120, profile="auto",
+                 _proj=None, _proj_cache=None):
         self.url = url or DEFAULT_URL
         self.model = model or ""
         self.layer = int(layer) if layer is not None else -1
         self.adapter_path = adapter_path
         self.api_key = api_key or ""
         self.timeout = timeout
-        self._proj = projector.load_projection(adapter_path) if adapter_path else None
-        self._proj_cache = {}
+        self._proj = _proj if _proj is not None else (projector.load_projection(adapter_path) if adapter_path else None)
+        self._proj_cache = _proj_cache if _proj_cache is not None else {}
         if profile == "auto" or not profile:
             self.profile = str(self._proj.get("target_profile", "minimax_h3")) if self._proj else "minimax_h3"
         else:
@@ -637,7 +807,15 @@ class UniCondRemoteCLIP:
             api_key=self.api_key,
             timeout=self.timeout,
             profile=self.profile,
+            _proj=self._proj,
+            _proj_cache=self._proj_cache,
         )
+
+    def unload(self):
+        """Release cached GPU projection weights and optional MingConnector weights."""
+        self._proj_cache.clear()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     def add_hooks_to_dict(self, pooled_dict):
         return pooled_dict
@@ -656,6 +834,16 @@ class UniCondRemoteCLIP:
         if self.profile == "qwen_image_21":
             parts = build_parts(text, images=images, picture_label="<image%d>")
             return {"unicond": {"parts": parts, "keep_vision": bool(keep_vision)}}
+        if self.profile == "ming_image":
+            if images:
+                raise NotImplementedError(
+                    "Universal Conditioner ming_image profile currently supports text-only prompts; "
+                    "reference images are not supported yet."
+                )
+            raw_text = text if isinstance(text, str) else ""
+            is_empty = (raw_text.strip() == "")
+            parts = build_parts(raw_text)
+            return {"unicond": {"parts": parts, "keep_vision": False, "is_empty": is_empty, "raw_text": raw_text}}
         parts = build_parts(text, images=images, minimax_ref_items=minimax_ref_items, picture_label=picture_label)
         return {"unicond": {"parts": parts, "keep_vision": True}}
 
@@ -669,13 +857,42 @@ class UniCondRemoteCLIP:
             torch_dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
         if isinstance(tokens, dict) and "unicond" in tokens:
-            parts = tokens["unicond"]["parts"]
-            keep_vision = bool(tokens["unicond"].get("keep_vision", True))
+            uc_tok = tokens["unicond"]
+            parts = uc_tok["parts"]
+            keep_vision = bool(uc_tok.get("keep_vision", True))
+            is_empty = bool(uc_tok.get("is_empty", False))
+            raw_text = uc_tok.get("raw_text", None)
         elif isinstance(tokens, str):
             parts = build_parts(tokens)
             keep_vision = True
+            is_empty = (tokens.strip() == "")
+            raw_text = tokens
         else:
             raise ValueError("UniCondRemoteCLIP received unsupported token payload: %r" % (type(tokens),))
+
+        # Fast-path bit-exact empty/uncond conditioning for Ming Image (0 ms, 0 HTTP round-trip!)
+        if (
+            self.profile == "ming_image"
+            and is_empty
+            and self._proj is not None
+            and "empty_cap_out" in self._proj
+            and "empty_direct_out" in self._proj
+        ):
+            cap_e = self._proj["empty_cap_out"]
+            dir_e = self._proj["empty_direct_out"]
+            if cap_e.dim() == 2:
+                cap_e = cap_e.unsqueeze(0)
+            if dir_e.dim() == 2:
+                dir_e = dir_e.unsqueeze(0)
+            cap_feats = cap_e.to(device=out_device, dtype=torch.float32).contiguous()
+            direct_context = dir_e.to(device=out_device, dtype=torch.float32).contiguous()
+            extra = {"pooled_output": None, "direct_context": direct_context}
+            logging.info(
+                "Universal Conditioner [ming_image]: exact cached empty/uncond direct_seq=%d cap=%s (0.0ms)",
+                direct_context.shape[1],
+                tuple(cap_feats.shape),
+            )
+            return cap_feats, extra
 
         tap = self.layer
         tap_layers = None
@@ -701,13 +918,103 @@ class UniCondRemoteCLIP:
         proj_dev = (
             torch_dev
             if (self._proj is not None and torch_dev.type != "cpu"
-                and (any(k.startswith("seq.") for k in self._proj) or hidden.shape[-1] >= 10240))
+                and (any(k.startswith(("seq.", "cap.")) for k in self._proj) or "W_u" in self._proj or hidden.shape[-1] >= 10240))
             else hidden.device
         )
         unpack_profile = str(self._proj.get("unpack_target_vocab", "")).strip() if self._proj else ""
         embed_model = str(self._proj.get("target_embed_model", "")).strip() if self._proj else ""
         n_to_1 = str(self._proj.get("unpack_n_to_1", "mean")).strip() if self._proj else "mean"
         orig_segs = _extract_orig_text_segments(parts)
+
+        if self.profile == "ming_image":
+            if self._proj is None:
+                raise ValueError("ming_image profile requires a fitted Ming Image adapter")
+            start, end = find_user_span(token_texts, raw_seq)
+            h_user = hidden[0, start:end]
+            sliced_texts = token_texts[start:end] if token_texts and len(token_texts) == raw_seq else [""] * h_user.shape[0]
+            sliced_blens = (
+                token_byte_lens[start:end]
+                if token_byte_lens is not None
+                else [len(t.encode("utf-8")) for t in sliced_texts]
+            )
+            tail_end = raw_seq
+            if token_texts and len(token_texts) == raw_seq:
+                for k_idx in range(end, raw_seq):
+                    if token_texts[k_idx] == "<think>":
+                        tail_end = k_idx
+                        break
+            tail_idx = (tail_end - 1) if tail_end > end else (raw_seq - 1)
+            tail_vec = hidden[0, tail_idx : tail_idx + 1]
+
+            raw_suf = self._proj.get("suffix_ids")
+            if isinstance(raw_suf, str) and raw_suf.strip():
+                suffix_ids = [int(x) for x in json.loads(raw_suf)]
+            elif isinstance(raw_suf, (list, tuple)):
+                suffix_ids = [int(x) for x in raw_suf]
+            else:
+                suffix_ids = None
+
+            sp_1d = torch.zeros(h_user.shape[0], dtype=torch.long)
+            sl_1d = torch.zeros(h_user.shape[0], dtype=torch.long)
+            if unpack_profile == "ming_image" and embed_model:
+                tgt_tok = get_target_tokenizer("ming_image", embed_model=embed_model)
+                if suffix_ids is None:
+                    suffix_ids = tgt_tok.encode(MING_SUFFIX_TEXT, add_special_tokens=False)
+                if is_empty or h_user.shape[0] == 0:
+                    user_ids = []
+                    u_h = hidden.new_empty((0, hidden.shape[-1]))
+                    sp_u = torch.zeros(0, dtype=torch.long)
+                    sl_u = torch.zeros(0, dtype=torch.long)
+                else:
+                    orig_cand = raw_text if isinstance(raw_text, str) and raw_text else (orig_segs[0] if orig_segs else "")
+                    matched = _match_orig_segment(
+                        orig_cand, sliced_blens, sliced_texts, use_bytes=(token_byte_lens is not None)
+                    )
+                    prompt_str = matched if matched is not None else "".join(sliced_texts)
+                    user_ids = tgt_tok.encode(prompt_str, add_special_tokens=False)
+                    user_blens = target_token_byte_lens(tgt_tok, user_ids)
+                    u_h, sp_u, sl_u, _ = unpack_by_spans_with_info(h_user, sliced_blens, user_blens, n_to_1=n_to_1)
+                n_suf = len(suffix_ids)
+                h_main = torch.cat([u_h, tail_vec.expand(n_suf, -1)], dim=0)
+                emb = lookup_target_embeddings(embed_model, list(user_ids) + list(suffix_ids)).to(
+                    device=h_main.device, dtype=h_main.dtype
+                )
+                h_var = torch.cat([h_main, emb], dim=-1).unsqueeze(0).contiguous()
+                sp = torch.cat([sp_u, torch.zeros(n_suf, dtype=torch.long)], dim=0).unsqueeze(0)
+                sl = torch.cat([sl_u, torch.zeros(n_suf, dtype=torch.long)], dim=0).unsqueeze(0)
+            else:
+                n_suf = len(suffix_ids) if suffix_ids else 0
+                if is_empty or h_user.shape[0] == 0:
+                    h_main = tail_vec.expand(max(1, n_suf), -1)
+                    sp = torch.zeros((1, h_main.shape[0]), dtype=torch.long)
+                    sl = torch.zeros((1, h_main.shape[0]), dtype=torch.long)
+                else:
+                    h_main = torch.cat([h_user, tail_vec.expand(n_suf, -1)], dim=0) if n_suf else h_user
+                    sp = torch.cat([sp_1d, torch.zeros(n_suf, dtype=torch.long)], dim=0).unsqueeze(0)
+                    sl = torch.cat([sl_1d, torch.zeros(n_suf, dtype=torch.long)], dim=0).unsqueeze(0)
+                h_var = h_main.unsqueeze(0).contiguous()
+
+            with torch.no_grad():
+                cap_feats, direct_context = projector.project_ming_dual(
+                    h_var.to(proj_dev), self._proj, self._proj_cache, split_pos=sp, split_len=sl
+                )
+                if str(self._proj.get("cap_mode", "direct")).strip() == "pre_conn":
+                    cap_feats = _run_ming_connector(cap_feats, embed_model, self._proj_cache, proj_dev)
+
+            cap_feats = cap_feats.to(out_device)
+            direct_context = direct_context.to(out_device)
+            extra = {"pooled_output": None, "direct_context": direct_context}
+            logging.info(
+                "Universal Conditioner [ming_image]: model=%s direct_seq=%d/%d cap=%s layers=%s prefill=%.1fms http=%.1fms",
+                meta.get("model", "?"),
+                direct_context.shape[1],
+                raw_seq,
+                tuple(cap_feats.shape),
+                meta.get("layers", meta.get("layer", "final")),
+                float(meta.get("prefill_ms", 0.0)),
+                float(meta.get("http_ms", 0.0)),
+            )
+            return cap_feats, extra
 
         if self.profile == "qwen_image_21":
             start, end = find_qi21_span(token_texts, raw_seq)
@@ -777,6 +1084,10 @@ class UniCondRemoteCLIP:
             return cond, extra
 
         start, end = find_user_span(token_texts, raw_seq)
+        if end == start and raw_seq > 0:
+            # Guard empty prompt (e.g. CFG uncond) so downstream MiniMax H3 never receives 0 tokens
+            start = max(0, min(start, raw_seq - 1))
+            end = start + 1
         has_sink = self._proj is not None and self._proj.get("sink_out") is not None
         sp, sl = None, None
         if unpack_profile and token_texts and len(token_texts) == raw_seq:

@@ -44,11 +44,17 @@ import seq_connector  # noqa: E402
 from tools.ridge_math import (  # noqa: E402
     collect_sample_images,
     compute_gram,
+    dit_reader_token_loss,
+    eval_dit_reader,
     eval_masked,
     eval_std_r2,
+    factorize_low_rank_w,
+    fit_multi_block_ridge,
     fit_ridge,
     fit_two_block_ridge,
+    load_dit_reader,
     solve_block_ridge,
+    solve_multi_block_ridge,
 )
 
 SINK_NORM_THRESHOLD = 2000.0
@@ -649,7 +655,9 @@ def greedy_layer_sweep(
     }
 
 
-def compute_oof_bases_clean(tr_seqs, te_seqs, ref_seqs, ridge, d_main, n_folds=5, device="cuda"):
+def compute_oof_bases_clean(
+    tr_seqs, te_seqs, ref_seqs, ridge, d_main, n_folds=5, rank=0, dit_gram=None, device="cuda"
+):
     """5-fold OOF Ridge predictions with strict non-sink masking inside every fold."""
     t0 = time.perf_counter()
     lm, le = ridge["lam_main"], ridge["lam_emb"]
@@ -660,6 +668,8 @@ def compute_oof_bases_clean(tr_seqs, te_seqs, ref_seqs, ridge, d_main, n_folds=5
     fold_size = (n + n_folds - 1) // n_folds
     oof_bases = [None] * n
 
+    block_sizes = ridge.get("block_sizes")
+    block_lambdas = ridge.get("block_lambdas")
     for f in range(n_folds):
         v0 = f * fold_size
         v1 = min(n, v0 + fold_size)
@@ -667,30 +677,42 @@ def compute_oof_bases_clean(tr_seqs, te_seqs, ref_seqs, ridge, d_main, n_folds=5
         trn_s = tr_seqs[:v0] + tr_seqs[v1:]
         Xtr, Ytr, _, _ = flatten_clean_seqs(trn_s)
         xtx, xty, m_in, s_in, m_out, s_out = compute_gram(Xtr, Ytr, device=device)
-        W_f = solve_block_ridge(xtx, xty, d_main, lm, le, device=device)
+        if block_sizes and block_lambdas:
+            W_f = solve_multi_block_ridge(xtx, xty, block_sizes, block_lambdas, device=device)
+        else:
+            W_f = solve_block_ridge(xtx, xty, d_main, lm, le, device=device)
+        wu_f, wv_f = None, None
+        if rank > 0:
+            wu_f, wv_f, _ = factorize_low_rank_w(W_f, rank, std_out=s_out, dit_gram=dit_gram, device=device)
+            wu_f, wv_f = wu_f.to(device), wv_f.to(device)
         mi_g, si_g = m_in.to(device), s_in.to(device)
         mo_g, so_g = m_out.to(device), s_out.to(device)
         with torch.no_grad():
             for offset, s in enumerate(val_s):
                 xn = (s["x"].float().to(device) - mi_g) / si_g
-                pred_raw = (xn @ W_f) * so_g + mo_g
+                yn_f = (xn @ wu_f) @ wv_f if wu_f is not None else (xn @ W_f)
+                pred_raw = yn_f * so_g + mo_g
                 pred_n = (pred_raw - m_out_full) / s_out_full
                 oof_bases[v0 + offset] = pred_n.to(torch.bfloat16).cpu()
-        del Xtr, Ytr, xtx, xty, W_f
+        del Xtr, Ytr, xtx, xty, W_f, wu_f, wv_f
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
     mi_g, si_g = ridge["mean_in"].to(device), ridge["std_in"].to(device)
-    W_g = ridge["W"].to(device)
+    has_lr = "W_u" in ridge and "W_v" in ridge
+    wu_g = ridge["W_u"].float().to(device) if has_lr else None
+    wv_g = ridge["W_v"].float().to(device) if has_lr else None
+    W_g = None if has_lr else ridge["W"].to(device)
     te_bases = []
     ref_bases = []
     with torch.no_grad():
         for s in te_seqs:
             xn = (s["x"].float().to(device) - mi_g) / si_g
-            te_bases.append((xn @ W_g).to(torch.bfloat16).cpu())
+            bn = (xn @ wu_g) @ wv_g if has_lr else (xn @ W_g)
+            te_bases.append(bn.to(torch.bfloat16).cpu())
         for s in ref_seqs:
             xn = (s["x"].float().to(device) - mi_g) / si_g
-            bn = xn @ W_g
+            bn = (xn @ wu_g) @ wv_g if has_lr else (xn @ W_g)
             bn[~s["valid"].to(device)] = 0.0
             ref_bases.append(bn.to(torch.bfloat16).cpu())
 
@@ -723,20 +745,26 @@ def train_oof_seq_clean(
     d_model=1024,
     n_layers=4,
     n_heads=16,
+    qk_norm=True,
+    norm_type="rms",
+    layerscale_init=0.1,
     epochs=40,
     batch_size=32,
     lr=4e-4,
     dial_weight=3.5,
     split_dial_weight=5.5,
+    dit_reader=None,
+    dit_loss_weight=0.0,
     device="cuda",
 ):
     """Train OOF Bidirectional Refinement Connector with optional `base_plus_emb` and `(split_pos, split_len)`
     embeddings, logging train/val loss and stratified ALL/NON_DIAL/EXACT_DIAL/SPLIT_DIAL metrics."""
-    d_out = ridge["W"].shape[1]
+    d_out = ridge["mean_out"].shape[0]
     m_out = ridge["mean_out"].to(device)
     s_out = ridge["std_out"].to(device)
     emb_m_in = ridge["mean_in"][-d_out:].float()
     emb_s_in = ridge["std_in"][-d_out:].float()
+    use_dit = dit_reader is not None and float(dit_loss_weight) > 0.0
 
     use_emb = seq_input == "base_plus_emb"
     d_seq_in = (2 * d_out) if use_emb else d_out
@@ -754,6 +782,9 @@ def train_oof_seq_clean(
         conv_kernel=5,
         dropout=0.15,
         use_split_emb=use_split_emb,
+        qk_norm=qk_norm,
+        norm_type=norm_type,
+        layerscale_init=layerscale_init,
     ).to(device)
     n_params = sum(p.numel() for p in net.parameters())
     print(
@@ -833,7 +864,10 @@ def train_oof_seq_clean(
         tok_huber = F.smooth_l1_loss(pn_a, yn_a, reduction="none", beta=1.5).mean(dim=-1)
         tok_cos = 1.0 - F.cosine_similarity(p_a, y_a, dim=-1)
         tok_rel = (p_a - y_a).norm(dim=-1) / y_a.norm(dim=-1).clamp(min=1e-6)
-        return (w * (tok_huber + 1.0 * tok_cos + 0.35 * tok_rel)).mean()
+        tok_loss = tok_huber + 1.0 * tok_cos + 0.35 * tok_rel
+        if use_dit:
+            tok_loss = tok_loss + float(dit_loss_weight) * dit_reader_token_loss(p_a, y_a, dit_reader)
+        return (w * tok_loss).mean()
 
     def evaluate():
         net.eval()
@@ -859,16 +893,23 @@ def train_oof_seq_clean(
         P, T, M, N1 = torch.cat(ps, 0), torch.cat(ts, 0), torch.cat(tm, 0), torch.cat(n1m, 0)
         stats = _eval_stratified(P, T, M, N1, m_out, s_out)
         stats["val_loss"] = val_loss_sum / max(1, val_batches)
+        if dit_reader is not None:
+            dc, dr2, _, _ = eval_dit_reader(P, T, dit_reader, mask=M)
+            stats["dit_dial_cos"] = dc
+            stats["dit_dial_r2"] = dr2
         return stats
 
     def score_stats(st):
-        return (
+        base = (
             0.20 * st["all"]["cos"]
             + 0.20 * st["all"]["std_r2"]
             + 0.25 * st["dial"]["cos"]
             + 0.15 * st["exact_dial"]["std_r2"]
             + 0.20 * st["split_dial"]["std_r2"]
         )
+        if use_dit and "dit_dial_cos" in st:
+            return 0.75 * base + 0.25 * st["dit_dial_cos"]
+        return base
 
     b = evaluate()
     print(
@@ -898,9 +939,10 @@ def train_oof_seq_clean(
             yn_true = (yt - m_out) / s_out
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                 delta = net(Sin, valid_mask=valid, split_pos=sp, split_len=sl)
-                pred_n = Base.float() + delta.float()
-                pred = pred_n * s_out + m_out
-                loss = compute_loss(pred_n, pred, yt, yn_true, valid, typo, non1)
+            # Compute loss + DiT reader strictly in FP32 outside autocast
+            pred_n = Base.float() + delta.float()
+            pred = pred_n * s_out + m_out
+            loss = compute_loss(pred_n, pred, yt, yn_true, valid, typo, non1)
             opt.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
@@ -950,22 +992,33 @@ def save_h3_adapter(
     source_file="",
     source_sha256="",
 ):
+    # Save tiny 1D normalization stats, sink_out, and clamps in FP32 to avoid FP16 drift/overflow
     tensors = {
-        "W": ridge_txt["W"].half().contiguous(),
-        "mean_in": ridge_txt["mean_in"].half().contiguous(),
-        "std_in": ridge_txt["std_in"].half().contiguous(),
-        "mean_out": ridge_txt["mean_out"].half().contiguous(),
-        "std_out": ridge_txt["std_out"].half().contiguous(),
-        "sink_out": sink_out.half().contiguous(),
-        "clamp_lo": clamp_lo.half().contiguous(),
-        "clamp_hi": clamp_hi.half().contiguous(),
+        "mean_in": ridge_txt["mean_in"].float().contiguous(),
+        "std_in": ridge_txt["std_in"].float().contiguous(),
+        "mean_out": ridge_txt["mean_out"].float().contiguous(),
+        "std_out": ridge_txt["std_out"].float().contiguous(),
+        "sink_out": sink_out.float().contiguous(),
+        "clamp_lo": clamp_lo.float().contiguous(),
+        "clamp_hi": clamp_hi.float().contiguous(),
     }
+    if "W_u" in ridge_txt and "W_v" in ridge_txt:
+        tensors["W_u"] = ridge_txt["W_u"].half().contiguous()
+        tensors["W_v"] = ridge_txt["W_v"].half().contiguous()
+        d_in, d_out = int(ridge_txt["W_u"].shape[0]), int(ridge_txt["W_v"].shape[1])
+    else:
+        tensors["W"] = ridge_txt["W"].half().contiguous()
+        d_in, d_out = int(ridge_txt["W"].shape[0]), int(ridge_txt["W"].shape[1])
     if ridge_vis is not None:
-        tensors["W_vis"] = ridge_vis["W"].half().contiguous()
-        tensors["mean_in_vis"] = ridge_vis["mean_in"].half().contiguous()
-        tensors["std_in_vis"] = ridge_vis["std_in"].half().contiguous()
-        tensors["mean_out_vis"] = ridge_vis["mean_out"].half().contiguous()
-        tensors["std_out_vis"] = ridge_vis["std_out"].half().contiguous()
+        if "W_u" in ridge_vis and "W_v" in ridge_vis:
+            tensors["W_vis_u"] = ridge_vis["W_u"].half().contiguous()
+            tensors["W_vis_v"] = ridge_vis["W_v"].half().contiguous()
+        else:
+            tensors["W_vis"] = ridge_vis["W"].half().contiguous()
+        tensors["mean_in_vis"] = ridge_vis["mean_in"].float().contiguous()
+        tensors["std_in_vis"] = ridge_vis["std_in"].float().contiguous()
+        tensors["mean_out_vis"] = ridge_vis["mean_out"].float().contiguous()
+        tensors["std_out_vis"] = ridge_vis["std_out"].float().contiguous()
     clip_base = os.path.basename(clip_32b_name) if clip_32b_name else ""
     meta = {
         "target_profile": "minimax_h3",
@@ -974,8 +1027,8 @@ def save_h3_adapter(
         "target_embed_model": clip_base,
         "tap": str(int(layers[-1])),
         "layers": json.dumps([int(x) for x in layers]),
-        "d_in": str(int(ridge_txt["W"].shape[0])),
-        "d_out": str(int(ridge_txt["W"].shape[1])),
+        "d_in": str(d_in),
+        "d_out": str(d_out),
         "lambda": str(ridge_txt["lam_main"]),
         "lambda_emb": str(ridge_txt["lam_emb"]),
         "source_model": source_model,
@@ -983,6 +1036,10 @@ def save_h3_adapter(
         "source_sha256": source_sha256,
         "target_model": clip_base or "qwen3vl_32b_minimax_h3",
     }
+    if "W_u" in ridge_txt and "W_v" in ridge_txt:
+        meta["rank"] = str(int(ridge_txt["W_u"].shape[1]))
+    if ridge_vis is not None and "W_u" in ridge_vis and "W_v" in ridge_vis:
+        meta["rank_vis"] = str(int(ridge_vis["W_u"].shape[1]))
     if net is not None:
         tensors.update(seq_connector.state_dict_prefixed(net, prefix="seq.", dtype=torch.bfloat16))
         meta["connector_type"] = "seq_base_emb_refine_v2" if seq_input == "base_plus_emb" else "seq_base_refine_v1"
@@ -1012,10 +1069,18 @@ def main():
     parser.add_argument("--d-model", type=int, default=1024)
     parser.add_argument("--n-layers", type=int, default=4)
     parser.add_argument("--n-heads", type=int, default=16)
+    parser.add_argument("--qk-norm", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--norm-type", default="rms", choices=("layer", "rms"))
+    parser.add_argument("--layerscale-init", type=float, default=0.1)
     parser.add_argument("--epochs", type=int, default=40)
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--dial-weight", type=float, default=3.5)
     parser.add_argument("--split-dial-weight", type=float, default=5.5)
+    parser.add_argument("--dit-model", default="", help="Optional MiniMax H3 DiT safetensors for J-Space condition_proj loss & weighted SVD")
+    parser.add_argument("--dit-loss-weight", type=float, default=0.5, help="Weight of condition_proj DiT-space loss when --dit-model is provided")
+    parser.add_argument("--ridge-mode", default="multi_block", choices=("two_block", "multi_block"))
+    parser.add_argument("--rank", type=int, default=0, help="Optional low-rank SVD factorization of W into W_u/W_v (0 = full dense W)")
+    parser.add_argument("--rank-vis", type=int, default=0, help="Optional low-rank SVD factorization of W_vis into W_vis_u/W_vis_v (0 = full dense)")
     parser.add_argument("--cache-path", default="")
     parser.add_argument("--extract-only", action="store_true", help="Save --cache-path and exit before fitting Ridge/connector")
     parser.add_argument("--out-dir", default="./adapters/minimax-h3")
@@ -1158,20 +1223,62 @@ def main():
         flush=True,
     )
 
-    ridge_txt = fit_two_block_ridge(
-        Xtr,
-        Ytr,
-        Xte,
-        Yte,
-        Dte,
-        d_main=d_main,
-        lam_mains=(10000.0, 30000.0, 100000.0),
-        lam_embs=(3000.0, 10000.0, 30000.0),
-    )
+    dit_reader = load_dit_reader(args.dit_model, "minimax_h3") if args.dit_model else None
+    dit_gram = dit_reader.sensitivity_gram() if dit_reader is not None else None
+    if dit_reader is not None:
+        print(f"[J-SPACE] Loaded H3 condition_proj reader ({os.path.basename(args.dit_model)})", flush=True)
+
+    if args.ridge_mode == "multi_block":
+        layer_dim = d_main // len(layers)
+        emb_tail = Xtr.shape[1] - d_main
+        block_sizes = [layer_dim] * len(layers) + ([emb_tail] if emb_tail > 0 else [])
+        ridge_txt = fit_multi_block_ridge(
+            Xtr,
+            Ytr,
+            Xte,
+            Yte,
+            Dte,
+            block_sizes=block_sizes,
+            dit_reader=dit_reader,
+            lam_mains=(10000.0, 30000.0, 100000.0),
+            lam_embs=(3000.0, 10000.0, 30000.0),
+            has_emb_tail=(emb_tail > 0),
+        )
+    else:
+        ridge_txt = fit_two_block_ridge(
+            Xtr,
+            Ytr,
+            Xte,
+            Yte,
+            Dte,
+            d_main=d_main,
+            lam_mains=(10000.0, 30000.0, 100000.0),
+            lam_embs=(3000.0, 10000.0, 30000.0),
+        )
     W_diag = ridge_txt["W"]
     blk_names = [f"L{l}" for l in layers] + (["e_tgt"] if W_diag.shape[0] > d_main else [])
     blk_norms = [f"{nm}={W_diag[i * 5120 : (i + 1) * 5120].norm().item():.1f}" for i, nm in enumerate(blk_names)]
     print("[W-BLOCK-NORMS] " + " | ".join(blk_norms), flush=True)
+    if args.rank > 0:
+        wu, wv, energy = factorize_low_rank_w(
+            ridge_txt["W"], args.rank, std_out=ridge_txt["std_out"], dit_gram=dit_gram
+        )
+        ridge_txt["W_u"] = wu
+        ridge_txt["W_v"] = wv
+        Xte_n = (Xte.float().cuda() - ridge_txt["mean_in"].cuda()) / ridge_txt["std_in"].cuda()
+        Yte_g = Yte.float().cuda()
+        Dte_g = Dte.cuda()
+        pred_lr = ((Xte_n @ wu.cuda()) @ wv.cuda()) * ridge_txt["std_out"].cuda() + ridge_txt["mean_out"].cuda()
+        ridge_txt["cos"], ridge_txt["r2"], _, _ = eval_masked(pred_lr, Yte_g)
+        ridge_txt["typo_cos"], ridge_txt["typo_r2"], _, _ = eval_masked(pred_lr, Yte_g, Dte_g)
+        del Xte_n, Yte_g, Dte_g, pred_lr
+        print(
+            f"[LOW-RANK W] rank={args.rank} ({'DiT-weighted' if dit_gram is not None else 'std-weighted'}) "
+            f"energy={energy * 100:.2f}% | W_u={tuple(wu.shape)} W_v={tuple(wv.shape)} | "
+            f"ALL cos={ridge_txt['cos']:.4f} r2={ridge_txt['r2']:.4f} | "
+            f"DIAL cos={ridge_txt['typo_cos']:.4f} r2={ridge_txt['typo_r2']:.4f}",
+            flush=True,
+        )
 
     Ytr_f = Ytr.float()
     clamp_lo = Ytr_f.min(dim=0).values - 2.0 * ridge_txt["std_out"]
@@ -1189,13 +1296,24 @@ def main():
                 Y_vis[tr_v],
                 X_vis[te_v],
                 Y_vis[te_v],
-                lambdas=(100000.0, 300000.0, 1000000.0, 3000000.0),
+                lambdas=(30000.0, 100000.0, 300000.0, 1000000.0, 3000000.0),
             )
             print(
                 f"[Dual Multi-Layer Vision Ridge] cos={ridge_vis['cos']:.4f} "
                 f"r2={ridge_vis['r2']:.4f} (lam={ridge_vis['lambda']:.0f})",
                 flush=True,
             )
+            if args.rank_vis > 0:
+                wvu, wvv, ev = factorize_low_rank_w(
+                    ridge_vis["W"], args.rank_vis, std_out=ridge_vis["std_out"], dit_gram=dit_gram
+                )
+                ridge_vis["W_u"] = wvu
+                ridge_vis["W_v"] = wvv
+                print(
+                    f"[LOW-RANK W_vis] rank={args.rank_vis} energy={ev * 100:.2f}% | "
+                    f"W_vis_u={tuple(wvu.shape)} W_vis_v={tuple(wvv.shape)}",
+                    flush=True,
+                )
 
     save_h3_adapter(
         os.path.join(args.out_dir, f"{args.out_prefix}-dual-ridge.safetensors"),
@@ -1228,10 +1346,11 @@ def main():
 
     print("\n=== Computing 5-Fold Out-of-Fold Clean Ridge Bases ===", flush=True)
     oof_bases, te_bases, ref_bases = compute_oof_bases_clean(
-        tr_seqs, te_seqs, ref_text_seqs, ridge_txt, d_main=d_main, n_folds=5
+        tr_seqs, te_seqs, ref_text_seqs, ridge_txt, d_main=d_main, n_folds=5, rank=args.rank, dit_gram=dit_gram
     )
 
-    print(f"\n=== Training OOF Bidirectional Refinement Connector ({args.epochs} epochs) ===", flush=True)
+    dit_lw = args.dit_loss_weight if dit_reader is not None else 0.0
+    print(f"\n=== Training OOF Bidirectional Refinement Connector ({args.epochs} epochs, dit_lw={dit_lw}) ===", flush=True)
     net, best_st = train_oof_seq_clean(
         tr_seqs,
         te_seqs,
@@ -1245,12 +1364,38 @@ def main():
         d_model=args.d_model,
         n_layers=args.n_layers,
         n_heads=args.n_heads,
+        qk_norm=args.qk_norm,
+        norm_type=args.norm_type,
+        layerscale_init=args.layerscale_init,
         epochs=args.epochs,
         batch_size=args.batch_size,
         dial_weight=args.dial_weight,
         split_dial_weight=args.split_dial_weight,
+        dit_reader=dit_reader,
+        dit_loss_weight=dit_lw,
     )
     if net is not None:
+        meta_seq = {
+            "n_train_prompts": len(tr_seqs),
+            "n_train_tokens": int(sum(int(s["valid"].sum().item()) for s in tr_seqs)),
+            "cos_test": round(best_st["all"]["cos"], 6),
+            "r2_test": round(best_st["all"]["r2"], 6),
+            "std_r2_test": round(best_st["all"]["std_r2"], 6),
+            "non_dial_cos_test": round(best_st["non_dial"]["cos"], 6),
+            "non_dial_std_r2_test": round(best_st["non_dial"]["std_r2"], 6),
+            "dial_cos_test": round(best_st["dial"]["cos"], 6),
+            "dial_r2_test": round(best_st["dial"]["r2"], 6),
+            "dial_std_r2_test": round(best_st["dial"]["std_r2"], 6),
+            "exact_dial_cos_test": round(best_st["exact_dial"]["cos"], 6),
+            "exact_dial_std_r2_test": round(best_st["exact_dial"]["std_r2"], 6),
+            "split_dial_cos_test": round(best_st["split_dial"]["cos"], 6),
+            "split_dial_std_r2_test": round(best_st["split_dial"]["std_r2"], 6),
+            "max_norm_ratio_test": round(best_st["max_norm_ratio"], 4),
+            "cos_test_vis": round(ridge_vis["cos"], 6) if ridge_vis else 0.0,
+            "r2_test_vis": round(ridge_vis["r2"], 6) if ridge_vis else 0.0,
+        }
+        if dit_lw > 0.0:
+            meta_seq["dit_loss_weight"] = dit_lw
         save_h3_adapter(
             os.path.join(args.out_dir, f"{args.out_prefix}-dual-seq.safetensors"),
             ridge_txt,
@@ -1261,25 +1406,7 @@ def main():
             layers,
             args.clip_32b,
             args.source_model,
-            {
-                "n_train_prompts": len(tr_seqs),
-                "n_train_tokens": int(sum(int(s["valid"].sum().item()) for s in tr_seqs)),
-                "cos_test": round(best_st["all"]["cos"], 6),
-                "r2_test": round(best_st["all"]["r2"], 6),
-                "std_r2_test": round(best_st["all"]["std_r2"], 6),
-                "non_dial_cos_test": round(best_st["non_dial"]["cos"], 6),
-                "non_dial_std_r2_test": round(best_st["non_dial"]["std_r2"], 6),
-                "dial_cos_test": round(best_st["dial"]["cos"], 6),
-                "dial_r2_test": round(best_st["dial"]["r2"], 6),
-                "dial_std_r2_test": round(best_st["dial"]["std_r2"], 6),
-                "exact_dial_cos_test": round(best_st["exact_dial"]["cos"], 6),
-                "exact_dial_std_r2_test": round(best_st["exact_dial"]["std_r2"], 6),
-                "split_dial_cos_test": round(best_st["split_dial"]["cos"], 6),
-                "split_dial_std_r2_test": round(best_st["split_dial"]["std_r2"], 6),
-                "max_norm_ratio_test": round(best_st["max_norm_ratio"], 4),
-                "cos_test_vis": round(ridge_vis["cos"], 6) if ridge_vis else 0.0,
-                "r2_test_vis": round(ridge_vis["r2"], 6) if ridge_vis else 0.0,
-            },
+            meta_seq,
             net=net,
             seq_input=args.seq_input,
             source_file=args.source_file,

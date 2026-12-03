@@ -33,9 +33,15 @@ import encoder  # noqa: E402
 import seq_connector  # noqa: E402
 from tools.ridge_math import (  # noqa: E402
     compute_gram,
+    dit_reader_token_loss,
+    eval_dit_reader,
     eval_masked,
+    factorize_low_rank_w,
+    fit_multi_block_ridge,
     fit_two_block_ridge,
+    load_dit_reader,
     solve_block_ridge,
+    solve_multi_block_ridge,
 )
 
 _CAPS_RE = re.compile(r"[A-Z]{2,}|[0-9]|[\$€£¥]")
@@ -304,7 +310,9 @@ def flatten_seqs(seqs):
     return X, Y, T, E
 
 
-def compute_oof_base_predictions(tr_seqs, te_seqs, ridge, d_main, n_folds=5, device="cuda"):
+def compute_oof_base_predictions(
+    tr_seqs, te_seqs, ridge, d_main, n_folds=5, rank=0, dit_gram=None, device="cuda"
+):
     t0 = time.perf_counter()
     lm, le = ridge["lam_main"], ridge["lam_emb"]
     m_out_full = ridge["mean_out"].to(device)
@@ -314,6 +322,8 @@ def compute_oof_base_predictions(tr_seqs, te_seqs, ridge, d_main, n_folds=5, dev
     fold_size = (n + n_folds - 1) // n_folds
     oof_bases = [None] * n
 
+    block_sizes = ridge.get("block_sizes")
+    block_lambdas = ridge.get("block_lambdas")
     for f in range(n_folds):
         v0 = f * fold_size
         v1 = min(n, v0 + fold_size)
@@ -321,25 +331,37 @@ def compute_oof_base_predictions(tr_seqs, te_seqs, ridge, d_main, n_folds=5, dev
         trn_s = tr_seqs[:v0] + tr_seqs[v1:]
         Xtr, Ytr, _, _ = flatten_seqs(trn_s)
         xtx, xty, m_in, s_in, m_out, s_out = compute_gram(Xtr, Ytr, device=device)
-        W_f = solve_block_ridge(xtx, xty, d_main, lm, le, device=device)
+        if block_sizes and block_lambdas:
+            W_f = solve_multi_block_ridge(xtx, xty, block_sizes, block_lambdas, device=device)
+        else:
+            W_f = solve_block_ridge(xtx, xty, d_main, lm, le, device=device)
+        wu_f, wv_f = None, None
+        if rank > 0:
+            wu_f, wv_f, _ = factorize_low_rank_w(W_f, rank, std_out=s_out, dit_gram=dit_gram, device=device)
+            wu_f, wv_f = wu_f.to(device), wv_f.to(device)
         mi_g, si_g = m_in.to(device), s_in.to(device)
         mo_g, so_g = m_out.to(device), s_out.to(device)
         with torch.no_grad():
             for offset, s in enumerate(val_s):
                 xn = (s["x"].float().to(device) - mi_g) / si_g
-                pred_raw = (xn @ W_f) * so_g + mo_g
+                yn_f = (xn @ wu_f) @ wv_f if wu_f is not None else (xn @ W_f)
+                pred_raw = yn_f * so_g + mo_g
                 oof_bases[v0 + offset] = ((pred_raw - m_out_full) / s_out_full).to(torch.bfloat16).cpu()
-        del Xtr, Ytr, xtx, xty, W_f
+        del Xtr, Ytr, xtx, xty, W_f, wu_f, wv_f
         torch.cuda.empty_cache()
 
     mi_g, si_g = ridge["mean_in"].to(device), ridge["std_in"].to(device)
-    W_g = ridge["W"].to(device)
+    has_lr = "W_u" in ridge and "W_v" in ridge
+    wu_g = ridge["W_u"].float().to(device) if has_lr else None
+    wv_g = ridge["W_v"].float().to(device) if has_lr else None
+    W_g = None if has_lr else ridge["W"].to(device)
     te_bases = []
     with torch.no_grad():
         for s in te_seqs:
             xn = (s["x"].float().to(device) - mi_g) / si_g
-            te_bases.append((xn @ W_g).to(torch.bfloat16).cpu())
-    print(f"[OOF {n_folds}-fold] Computed in {time.perf_counter() - t0:.1f}s", flush=True)
+            bn = (xn @ wu_g) @ wv_g if has_lr else (xn @ W_g)
+            te_bases.append(bn.to(torch.bfloat16).cpu())
+    print(f"[OOF {n_folds}-fold] Computed in {time.perf_counter() - t0:.1f}s (rank={rank})", flush=True)
     return oof_bases, te_bases
 
 
@@ -363,18 +385,24 @@ def train_oof_refinement_connector(
     d_model=768,
     n_layers=2,
     n_heads=8,
+    qk_norm=True,
+    norm_type="rms",
+    layerscale_init=0.1,
     epochs=32,
     batch_size=32,
     lr=4e-4,
     typo_weight=3.0,
     edit_weight=2.5,
     edit_typo_weight=4.0,
+    dit_reader=None,
+    dit_loss_weight=0.0,
     device="cuda",
 ):
-    d_out = ridge["W"].shape[1]
+    d_out = ridge["mean_out"].shape[0]
     m_out = ridge["mean_out"].to(device)
     s_out = ridge["std_out"].to(device)
     has_edits = any(s.get("is_edit", False) for s in te_seqs)
+    use_dit = dit_reader is not None and float(dit_loss_weight) > 0.0
 
     net = seq_connector.BidirectionalSeqConnector(
         d_in=d_out,
@@ -385,6 +413,9 @@ def train_oof_refinement_connector(
         ffn_mult=2,
         conv_kernel=5,
         dropout=0.15,
+        qk_norm=qk_norm,
+        norm_type=norm_type,
+        layerscale_init=layerscale_init,
     ).to(device)
 
     opt = torch.optim.AdamW(net.parameters(), lr=lr, weight_decay=0.03)
@@ -440,10 +471,12 @@ def train_oof_refinement_connector(
         ac, ar, arel, _ = eval_masked(P, T)
         tc, tr2, trel, tnorm = eval_masked(P, T, M)
         ec, er2, erel, enorm = eval_masked(P, T, E) if has_edits else (0.0, 0.0, 0.0, 1.0)
-        return ac, ar, arel, tc, tr2, trel, tnorm, ec, er2, erel, enorm
+        dtc, dtr2 = (eval_dit_reader(P, T, dit_reader, mask=M)[:2]) if dit_reader is not None else (0.0, 0.0)
+        return ac, ar, arel, tc, tr2, trel, tnorm, ec, er2, erel, enorm, dtc, dtr2
 
     def score_fn(m):
-        return (0.30 * m[0] + 0.35 * m[3] + 0.35 * m[7]) if has_edits else (0.45 * m[0] + 0.55 * m[3])
+        base = (0.30 * m[0] + 0.35 * m[3] + 0.35 * m[7]) if has_edits else (0.45 * m[0] + 0.55 * m[3])
+        return (0.75 * base + 0.25 * m[11]) if use_dit else base
 
     b = evaluate()
     best_score = score_fn(b)
@@ -463,20 +496,24 @@ def train_oof_refinement_connector(
             yn_true = (yt - m_out) / s_out
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                 delta = net(Base, valid_mask=valid)
-                pred_n = Base.float() + delta.float()
-                pred = pred_n * s_out + m_out
-                pn_a, yn_a = pred_n[valid], yn_true[valid]
-                p_a, y_a = pred[valid], yt[valid]
-                t_a, e_a = typo[valid], edit[valid]
-                w = torch.ones_like(pn_a[:, 0])
-                w = torch.where(e_a, edit_weight, w)
-                w = torch.where(t_a & ~e_a, typo_weight, w)
-                w = torch.where(t_a & e_a, edit_typo_weight, w)
-                w = w / w.mean().clamp(min=1e-6)
-                tok_mse = ((pn_a - yn_a) ** 2).mean(dim=-1)
-                tok_cos = 1.0 - F.cosine_similarity(p_a, y_a, dim=-1)
-                tok_rel = (p_a - y_a).norm(dim=-1) / y_a.norm(dim=-1).clamp(min=1e-6)
-                loss = (w * (tok_mse + 1.0 * tok_cos + 0.35 * tok_rel)).mean()
+            # Compute loss + DiT reader in FP32 outside autocast
+            pred_n = Base.float() + delta.float()
+            pred = pred_n * s_out + m_out
+            pn_a, yn_a = pred_n[valid], yn_true[valid]
+            p_a, y_a = pred[valid], yt[valid]
+            t_a, e_a = typo[valid], edit[valid]
+            w = torch.ones_like(pn_a[:, 0])
+            w = torch.where(e_a, edit_weight, w)
+            w = torch.where(t_a & ~e_a, typo_weight, w)
+            w = torch.where(t_a & e_a, edit_typo_weight, w)
+            w = w / w.mean().clamp(min=1e-6)
+            tok_mse = ((pn_a - yn_a) ** 2).mean(dim=-1)
+            tok_cos = 1.0 - F.cosine_similarity(p_a, y_a, dim=-1)
+            tok_rel = (p_a - y_a).norm(dim=-1) / y_a.norm(dim=-1).clamp(min=1e-6)
+            tok_loss = tok_mse + 1.0 * tok_cos + 0.35 * tok_rel
+            if use_dit:
+                tok_loss = tok_loss + float(dit_loss_weight) * dit_reader_token_loss(p_a, y_a, dit_reader)
+            loss = (w * tok_loss).mean()
             opt.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
@@ -493,9 +530,10 @@ def train_oof_refinement_connector(
             best_state = {k: v.detach().cpu().clone() for k, v in net.state_dict().items()}
         if (ep + 1) % 4 == 0 or ep + 1 == epochs or ep == 0:
             e_str = f" | EDIT cos={cur[7]:.4f} r2={cur[8]:.4f}" if has_edits else ""
+            d_str = f" | DiT_TYPO cos={cur[11]:.4f} r2={cur[12]:.4f}" if dit_reader is not None else ""
             print(
                 f"  [REFINE] ep {ep + 1:2d}/{epochs} tr_loss={tr_loss_sum/max(1,tr_batches):.4f} | "
-                f"ALL cos={cur[0]:.4f} r2={cur[1]:.4f} | TYPO cos={cur[3]:.4f} r2={cur[4]:.4f}{e_str} "
+                f"ALL cos={cur[0]:.4f} r2={cur[1]:.4f} | TYPO cos={cur[3]:.4f} r2={cur[4]:.4f}{e_str}{d_str} "
                 f"({time.perf_counter()-t0:.1f}s)",
                 flush=True,
             )
@@ -507,16 +545,23 @@ def train_oof_refinement_connector(
 
 
 def save_qi21_adapter(path, ridge, layers, clip_8b_name, source_model, meta_extra, net=None, clamp_lo=None, clamp_hi=None, n_to_1="last", source_file="", source_sha256=""):
+    # Save tiny 1D normalization stats and clamps in FP32 to avoid FP16 drift on high-range channels
     tensors = {
-        "W": ridge["W"].half().contiguous(),
-        "mean_in": ridge["mean_in"].half().contiguous(),
-        "std_in": ridge["std_in"].half().contiguous(),
-        "mean_out": ridge["mean_out"].half().contiguous(),
-        "std_out": ridge["std_out"].half().contiguous(),
+        "mean_in": ridge["mean_in"].float().contiguous(),
+        "std_in": ridge["std_in"].float().contiguous(),
+        "mean_out": ridge["mean_out"].float().contiguous(),
+        "std_out": ridge["std_out"].float().contiguous(),
     }
+    if "W_u" in ridge and "W_v" in ridge:
+        tensors["W_u"] = ridge["W_u"].half().contiguous()
+        tensors["W_v"] = ridge["W_v"].half().contiguous()
+        d_in, d_out = int(ridge["W_u"].shape[0]), int(ridge["W_v"].shape[1])
+    else:
+        tensors["W"] = ridge["W"].half().contiguous()
+        d_in, d_out = int(ridge["W"].shape[0]), int(ridge["W"].shape[1])
     if clamp_lo is not None and clamp_hi is not None:
-        tensors["clamp_lo"] = clamp_lo.half().contiguous()
-        tensors["clamp_hi"] = clamp_hi.half().contiguous()
+        tensors["clamp_lo"] = clamp_lo.float().contiguous()
+        tensors["clamp_hi"] = clamp_hi.float().contiguous()
     meta = {
         "target_profile": "qwen_image_21",
         "unpack_target_vocab": "qwen_image_21",
@@ -524,8 +569,8 @@ def save_qi21_adapter(path, ridge, layers, clip_8b_name, source_model, meta_extr
         "target_embed_model": os.path.basename(clip_8b_name) if clip_8b_name else "",
         "tap": str(int(layers[-1])),
         "layers": json.dumps([int(x) for x in layers]),
-        "d_in": str(int(ridge["W"].shape[0])),
-        "d_out": str(int(ridge["W"].shape[1])),
+        "d_in": str(d_in),
+        "d_out": str(d_out),
         "lambda": str(ridge["lam_main"]),
         "lambda_emb": str(ridge["lam_emb"]),
         "source_model": source_model,
@@ -533,6 +578,8 @@ def save_qi21_adapter(path, ridge, layers, clip_8b_name, source_model, meta_extr
         "source_sha256": source_sha256,
         "target_model": os.path.basename(clip_8b_name) if clip_8b_name else "qwen3vl_8b",
     }
+    if "W_u" in ridge and "W_v" in ridge:
+        meta["rank"] = str(int(ridge["W_u"].shape[1]))
     if net is not None:
         tensors.update(seq_connector.state_dict_prefixed(net, prefix="seq.", dtype=torch.bfloat16))
         meta["connector_type"] = "seq_base_refine_v1"
@@ -563,11 +610,18 @@ def main():
     parser.add_argument("--d-model", type=int, default=768)
     parser.add_argument("--n-layers", type=int, default=2)
     parser.add_argument("--n-heads", type=int, default=8)
+    parser.add_argument("--qk-norm", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--norm-type", default="rms", choices=("layer", "rms"))
+    parser.add_argument("--layerscale-init", type=float, default=0.1)
     parser.add_argument("--epochs", type=int, default=32)
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--typo-weight", type=float, default=3.0)
     parser.add_argument("--edit-weight", type=float, default=2.5)
     parser.add_argument("--edit-typo-weight", type=float, default=4.0)
+    parser.add_argument("--dit-model", default="", help="Optional QI 2.1 DiT safetensors for J-Space txt_in loss & weighted SVD")
+    parser.add_argument("--dit-loss-weight", type=float, default=0.5, help="Weight of txt_in DiT-space loss when --dit-model is provided")
+    parser.add_argument("--ridge-mode", default="multi_block", choices=("two_block", "multi_block"))
+    parser.add_argument("--rank", type=int, default=0, help="Optional low-rank SVD factorization of W into W_u/W_v (0 = full dense W)")
     parser.add_argument("--cache-path", default="")
     parser.add_argument("--out-dir", required=True)
     parser.add_argument("--out-prefix", default="unicond-qi21-v3.1")
@@ -624,7 +678,46 @@ def main():
     Xtr, Ytr, _, _ = flatten_seqs(tr_seqs)
     Xte, Yte, Tte, Ete = flatten_seqs(te_seqs)
     clamp_lo, clamp_hi = compute_channel_clamps(tr_seqs)
-    ridge = fit_two_block_ridge(Xtr, Ytr, Xte, Yte, Tte, d_main=d_main, E_te=Ete)
+    dit_reader = load_dit_reader(args.dit_model, "qwen_image_21") if args.dit_model else None
+    dit_gram = None
+    if dit_reader is not None:
+        typo_pool = Ytr[torch.cat([s["typo"] for s in tr_seqs], dim=0)]
+        sample_y = typo_pool if typo_pool.shape[0] >= 256 else Ytr
+        idx_j = torch.linspace(0, sample_y.shape[0] - 1, min(256, sample_y.shape[0])).long()
+        dit_gram = dit_reader.sensitivity_gram(sample_y[idx_j])
+        print(f"[J-SPACE] Loaded QI21 txt_in reader ({os.path.basename(args.dit_model)}), empirical Jacobian computed on {len(idx_j)} tokens", flush=True)
+
+    if args.ridge_mode == "multi_block":
+        layer_dim = d_main // len(layers)
+        emb_tail = Xtr.shape[1] - d_main
+        block_sizes = [layer_dim] * len(layers) + ([emb_tail] if emb_tail > 0 else [])
+        ridge = fit_multi_block_ridge(
+            Xtr, Ytr, Xte, Yte, Tte, block_sizes=block_sizes, E_te=Ete, dit_reader=dit_reader, has_emb_tail=(emb_tail > 0)
+        )
+    else:
+        ridge = fit_two_block_ridge(Xtr, Ytr, Xte, Yte, Tte, d_main=d_main, E_te=Ete)
+    if args.rank > 0:
+        wu, wv, energy = factorize_low_rank_w(
+            ridge["W"], args.rank, std_out=ridge["std_out"], dit_gram=dit_gram
+        )
+        ridge["W_u"] = wu
+        ridge["W_v"] = wv
+        Xte_n = (Xte.float().cuda() - ridge["mean_in"].cuda()) / ridge["std_in"].cuda()
+        Yte_g = Yte.float().cuda()
+        Tte_g = Tte.cuda()
+        Ete_g = Ete.cuda() if (Ete is not None and Ete.any()) else None
+        pred_lr = ((Xte_n @ wu.cuda()) @ wv.cuda()) * ridge["std_out"].cuda() + ridge["mean_out"].cuda()
+        ridge["cos"], ridge["r2"], _, _ = eval_masked(pred_lr, Yte_g)
+        ridge["typo_cos"], ridge["typo_r2"], _, _ = eval_masked(pred_lr, Yte_g, Tte_g)
+        if Ete_g is not None:
+            ridge["edit_cos"], ridge["edit_r2"], _, _ = eval_masked(pred_lr, Yte_g, Ete_g)
+        del Xte_n, Yte_g, Tte_g, Ete_g, pred_lr
+        print(
+            f"[LOW-RANK W] rank={args.rank} ({'J-weighted' if dit_gram is not None else 'std-weighted'}) "
+            f"energy={energy * 100:.2f}% | W_u={tuple(wu.shape)} W_v={tuple(wv.shape)} | "
+            f"ALL cos={ridge['cos']:.4f} r2={ridge['r2']:.4f} | TYPO cos={ridge['typo_cos']:.4f} r2={ridge['typo_r2']:.4f}",
+            flush=True,
+        )
     save_qi21_adapter(
         os.path.join(args.out_dir, f"{args.out_prefix}-ridge.safetensors"),
         ridge, layers, embed_model, args.source_model,
@@ -646,28 +739,36 @@ def main():
     gc.collect()
     torch.cuda.empty_cache()
 
-    oof_bases, te_bases = compute_oof_base_predictions(tr_seqs, te_seqs, ridge, d_main=d_main, n_folds=5)
+    oof_bases, te_bases = compute_oof_base_predictions(
+        tr_seqs, te_seqs, ridge, d_main=d_main, n_folds=5, rank=args.rank, dit_gram=dit_gram
+    )
+    dit_lw = args.dit_loss_weight if dit_reader is not None else 0.0
     net, (s_ac, s_ar, s_tc, s_tr, s_ec, s_er) = train_oof_refinement_connector(
         tr_seqs, te_seqs, oof_bases, te_bases, ridge,
         d_model=args.d_model, n_layers=args.n_layers, n_heads=args.n_heads,
+        qk_norm=args.qk_norm, norm_type=args.norm_type, layerscale_init=args.layerscale_init,
         epochs=args.epochs, batch_size=args.batch_size,
         typo_weight=args.typo_weight, edit_weight=args.edit_weight, edit_typo_weight=args.edit_typo_weight,
+        dit_reader=dit_reader, dit_loss_weight=dit_lw,
     )
     if net is not None:
+        meta_seq = {
+            "n_train_prompts": len(tr_seqs),
+            "n_train_edits": ne_tr,
+            "n_train_tokens": int(sum(s["y"].shape[0] for s in tr_seqs)),
+            "cos_test": round(s_ac, 6),
+            "r2_test": round(s_ar, 6),
+            "typo_cos_test": round(s_tc, 6),
+            "typo_r2_test": round(s_tr, 6),
+            "edit_cos_test": round(s_ec, 6),
+            "edit_r2_test": round(s_er, 6),
+        }
+        if dit_lw > 0.0:
+            meta_seq["dit_loss_weight"] = dit_lw
         save_qi21_adapter(
             os.path.join(args.out_dir, f"{args.out_prefix}.safetensors"),
             ridge, layers, embed_model, args.source_model,
-            {
-                "n_train_prompts": len(tr_seqs),
-                "n_train_edits": ne_tr,
-                "n_train_tokens": int(sum(s["y"].shape[0] for s in tr_seqs)),
-                "cos_test": round(s_ac, 6),
-                "r2_test": round(s_ar, 6),
-                "typo_cos_test": round(s_tc, 6),
-                "typo_r2_test": round(s_tr, 6),
-                "edit_cos_test": round(s_ec, 6),
-                "edit_r2_test": round(s_er, 6),
-            },
+            meta_seq,
             net=net, clamp_lo=clamp_lo, clamp_hi=clamp_hi, n_to_1=args.n_to_1,
             source_file=args.source_file, source_sha256=args.source_sha256,
         )
